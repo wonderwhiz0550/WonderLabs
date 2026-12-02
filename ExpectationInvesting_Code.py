@@ -94,6 +94,8 @@ config = {
     "min_spread": 0.02,                   # enforce discount_rate - terminal_growth >= 2%
     "random_seed": None,                  # set an int for reproducible simulations
     "gemini_model": "gemini-2.5-flash",
+    "openai_model": "gpt-4.1",            # any model that supports the Responses API
+    "ai_provider_order": ["gemini", "openai"],  # tried in this order; a provider with no key is skipped
 }
 _DEFAULTS = dict(config)  # snapshot so callers' mutations of `config` never corrupt defaults
 
@@ -182,6 +184,38 @@ def _estimate_beta(ticker, info_beta, market):
     return None, "unavailable"
 
 
+class _DataGap(Exception):
+    """Required statements are missing; retrying will not help."""
+
+
+def _fast_info(stock, *keys):
+    """Value from yfinance's lighter fast_info endpoint, trying several key spellings."""
+    try:
+        fi = stock.fast_info
+        for k in keys:
+            try:
+                v = fi[k]
+            except Exception:
+                v = getattr(fi, k, None)
+            if _ok(v) and v > 0:
+                return float(v)
+    except Exception:
+        pass
+    return None
+
+
+def _balance_sheet_shares(stock):
+    """Latest reported share count from the balance sheet (last resort)."""
+    try:
+        for df in (stock.quarterly_balance_sheet, stock.balance_sheet):
+            v = _pick(df, ["Ordinary Shares Number", "Share Issued"], "annual")
+            if _ok(v) and v > 0:
+                return float(v)
+    except Exception:
+        pass
+    return None
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_market_data(ticker, market="US", max_retries=3):
     """One pass over yfinance; returns plain python values. Raises (not cached) on repeated failure."""
@@ -189,13 +223,17 @@ def fetch_market_data(ticker, market="US", max_retries=3):
     for attempt in range(max_retries):
         try:
             stock = yf.Ticker(ticker)
-            info = stock.info or {}
+            try:
+                info = stock.info or {}
+            except Exception:
+                info = {}  # Yahoo sometimes rejects the profile call; fall back to other sources below
 
             hist = stock.history(period="5d")  # 5d so holidays/weekends don't give an empty frame
             if hist is not None and not hist.empty:
                 price = float(hist["Close"].dropna().iloc[-1])
             else:
-                price = info.get("currentPrice") or info.get("regularMarketPrice")
+                price = (info.get("currentPrice") or info.get("regularMarketPrice")
+                         or _fast_info(stock, "lastPrice", "last_price"))
 
             fin_q, cf_q = stock.quarterly_financials, stock.quarterly_cashflow
             fin_a, cf_a = stock.financials, stock.cashflow
@@ -217,14 +255,32 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                         rev_hist = [float(v) for v in s.values]
                         break
 
-            # Share count: market cap / price covers ALL share classes (dual-class names such as
-            # GOOGL or BRK-B), whereas Yahoo's sharesOutstanding can cover a single class.
-            market_cap = info.get("marketCap")
-            shares_info = info.get("sharesOutstanding")
+            # Share count. Preferred: market cap / price, which covers ALL share classes (GOOGL, BRK-B).
+            # Yahoo's profile call is often incomplete from shared cloud IPs, so fall back through
+            # fast_info and then the balance sheet instead of failing.
+            market_cap = info.get("marketCap") or _fast_info(stock, "marketCap", "market_cap")
+            shares_info = (info.get("sharesOutstanding") or info.get("impliedSharesOutstanding")
+                           or _fast_info(stock, "shares"))
             implied = market_cap / price if _ok(market_cap) and _ok(price) and price > 0 else None
-            shares = implied if implied else shares_info
+            shares, shares_source = (implied, "market cap / price") if implied else (None, None)
+            if not shares and _ok(shares_info) and shares_info > 0:
+                shares, shares_source = shares_info, "Yahoo shares outstanding"
+            if not shares:
+                bs_shares = _balance_sheet_shares(stock)
+                if bs_shares:
+                    shares, shares_source = bs_shares, "balance sheet"
+            if _ok(shares) and not _ok(market_cap) and _ok(price):
+                market_cap = shares * price
             share_mismatch = bool(implied and _ok(shares_info) and shares_info > 0
                                   and abs(implied / shares_info - 1) > 0.05)
+
+            # Do not cache or return incomplete data: raising here means the failure is not stored.
+            if not _ok(price) or not _ok(shares) or shares <= 0:
+                raise RuntimeError("Yahoo Finance returned no " + ("price" if not _ok(price) else "share count")
+                                   + " for " + ticker + ". Check the ticker, or try again in a minute "
+                                   "(Yahoo rate-limits shared servers).")
+            if not _ok(rev) or not _ok(fcf):
+                raise _DataGap("revenue or cash-flow statements are unavailable for " + ticker)
 
             beta, beta_source = _estimate_beta(ticker, info.get("beta"), market)
 
@@ -235,6 +291,7 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                 "rev_history": rev_hist,
                 "shares": float(shares) if _ok(shares) else None,
                 "share_mismatch": share_mismatch,
+                "shares_source": shares_source,
                 "market_cap": float(market_cap) if _ok(market_cap) else None,
                 "beta": beta, "beta_source": beta_source,
                 "name": info.get("longName") or info.get("shortName") or ticker,
@@ -242,10 +299,14 @@ def fetch_market_data(ticker, market="US", max_retries=3):
                 "currency": info.get("currency"),
                 "fin_currency": info.get("financialCurrency"),
             }
+        except _DataGap:
+            raise  # missing statements will not appear on retry
         except Exception as e:
             last_err = e
-            time.sleep(2 ** attempt)  # 1s, 2s, 4s backoff (Yahoo rate-limits aggressively)
-    raise RuntimeError(f"{type(last_err).__name__}: {last_err}")
+            if attempt < max_retries - 1:
+                time.sleep(2 ** attempt)  # 1s, 2s backoff (Yahoo rate-limits aggressively)
+    raise RuntimeError(str(last_err) if isinstance(last_err, RuntimeError)
+                       else f"{type(last_err).__name__}: {last_err}")
 
 
 # --------------------------------------------------------------------------- #
@@ -354,11 +415,13 @@ def _make_plot(prices, stock_price, median_price, lo, hi, ticker, conf, sym):
 # --------------------------------------------------------------------------- #
 # Gemini qualitative brief (search-grounded, aware of the DCF result)
 # --------------------------------------------------------------------------- #
-def _get_api_key():
+def _get_secret(name):
+    """Streamlit secrets first, then environment variables."""
     try:
-        return st.secrets["GOOGLE_API_KEY"]
+        val = st.secrets[name]
     except Exception:
-        return os.environ.get("GOOGLE_API_KEY")
+        val = os.environ.get(name)
+    return val or None
 
 
 def _grounding_sources(resp, limit=5):
@@ -376,14 +439,27 @@ def _grounding_sources(resp, limit=5):
     return out
 
 
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
-def _gemini_brief(ticker, company, context, today, model, market, _api_key):
-    """Raises on failure so errors are never cached. `_api_key` is excluded from the cache key."""
-    from google import genai
-    from google.genai import types
+def _openai_sources(resp, limit=5):
+    """URL citations from the Responses API web_search tool."""
+    out, seen = [], set()
+    try:
+        for item in (resp.output or []):
+            for part in (getattr(item, "content", None) or []):
+                for ann in (getattr(part, "annotations", None) or []):
+                    url = getattr(ann, "url", None)
+                    if getattr(ann, "type", "") == "url_citation" and url and url not in seen:
+                        seen.add(url)
+                        out.append(f"[{getattr(ann, 'title', None) or 'source'}]({url})")
+                    if len(out) >= limit:
+                        return out
+    except Exception:
+        pass
+    return out
 
+
+def _build_prompt(ticker, company, context, today, market):
     mk = MARKET_PRESETS[market]
-    prompt = f"""You are a senior equity research analyst. Produce a decision-oriented investment brief on {company} ({ticker}) as of {today}. Use current data from search (latest results, filings, news). If a figure is unavailable or uncertain, say so rather than estimating. {mk['research_note']}
+    return f"""You are a senior equity research analyst. Produce a decision-oriented investment brief on {company} ({ticker}) as of {today}. Use current data from search (latest results, filings, news). If a figure is unavailable or uncertain, say so rather than estimating. {mk['research_note']}
 
 Our quantitative model (FCFE DCF with Monte Carlo) reports: {context}
 Treat this as one input. In the Verdict, state whether you agree or disagree with it and why.
@@ -400,6 +476,13 @@ Use exactly these bold markdown headings, in this order, without printing the wo
 **7. Verdict** (100): Rating Buy/Hold/Avoid with confidence (Low/Med/High); bull/base/bear case, one line each with approximate price target and probability; top 3 catalysts (with dates if known); top 3 risks that would invalidate the thesis; what to monitor next quarter.
 
 Style: direct, quantified, specific to {company}. Prefer numbers over adjectives. Use bullets. Put the single most important insight in bold. Cite data sources and dates inline in brackets, e.g. {mk['cite_example']}."""
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _gemini_brief(prompt, model, _api_key):
+    """Raises on failure so errors are never cached. `_api_key` is excluded from the cache key."""
+    from google import genai
+    from google.genai import types
 
     # Search grounding is only exposed on the v1beta API, so pin it explicitly.
     client = genai.Client(
@@ -423,18 +506,89 @@ Style: direct, quantified, specific to {company}. Prefer numbers over adjectives
     return text
 
 
-def fetch_genai_stock_analysis(ticker, company_name=None, dcf_context="", model=None, market="US"):
-    """Returns (analysis_text | None, error_message | None)."""
-    api_key = _get_api_key()
-    if not api_key:
-        return None, "GOOGLE_API_KEY not found in Streamlit secrets or environment"
-    today = datetime.now(ZoneInfo(MARKET_PRESETS[market]["timezone"])).strftime("%d %b %Y")
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _openai_brief(prompt, model, _api_key):
+    """OpenAI Responses API with web search. If the search tool is rejected for this model or
+    account, retries without it and says so in the output. Raises on failure (never cached)."""
+    from openai import OpenAI
+
+    client = OpenAI(api_key=_api_key, timeout=90)
+    searched = True
     try:
-        text = _gemini_brief(ticker, company_name or ticker, dcf_context, today,
-                             model or _DEFAULTS["gemini_model"], market, api_key)
-        return text, None
-    except Exception as e:
-        return None, f"GenAI analysis failed: {type(e).__name__}: {e}"
+        resp = client.responses.create(model=model, input=prompt, tools=[{"type": "web_search"}])
+    except Exception as first:
+        msg = str(first).lower()
+        if "web_search" not in msg and "tool" not in msg:
+            raise  # not a tool problem (bad key, quota, model name...), so don't mask it
+        searched = False
+        resp = client.responses.create(model=model, input=prompt)
+
+    text = (getattr(resp, "output_text", "") or "").strip()
+    if not text:
+        raise RuntimeError("OpenAI returned an empty response")
+    if searched:
+        sources = _openai_sources(resp)
+        if sources:
+            text += "\n\n**Sources:** " + " · ".join(sources)
+    else:
+        text += ("\n\n*Note: generated without live web search, so recent figures may be outdated. "
+                 "Verify against filings.*")
+    return text
+
+
+_QUOTA_MARKERS = ("429", "resource_exhausted", "quota", "rate limit", "rate_limit", "too many requests")
+_COOLDOWN_SECONDS = 15 * 60
+_provider_cooldown = {}  # provider id -> time.time() until which it is skipped (per server process)
+
+
+def _is_quota_error(exc):
+    text = f"{type(exc).__name__} {exc}".lower()
+    return any(m in text for m in _QUOTA_MARKERS)
+
+
+def fetch_genai_stock_analysis(ticker, company_name=None, dcf_context="", model=None, market="US",
+                               openai_model=None, order=None):
+    """Tries each AI provider in `order` (default Gemini, then OpenAI) until one works.
+    A provider is skipped if its key is missing, or if it recently hit a quota/rate limit
+    (skipped for 15 minutes so later runs don't wait on a call that will fail again).
+    Returns (text | None, error | None, provider | None, note | None); `note` explains a fallback."""
+    today = datetime.now(ZoneInfo(MARKET_PRESETS[market]["timezone"])).strftime("%d %b %Y")
+    prompt = _build_prompt(ticker, company_name or ticker, dcf_context, today, market)
+
+    providers = {
+        "gemini": ("Gemini", "GOOGLE_API_KEY",
+                   lambda key: _gemini_brief(prompt, model or _DEFAULTS["gemini_model"], key)),
+        "openai": ("OpenAI", "OPENAI_API_KEY",
+                   lambda key: _openai_brief(prompt, openai_model or _DEFAULTS["openai_model"], key)),
+    }
+    errors, reasons = [], []
+    for pid in (order or _DEFAULTS["ai_provider_order"]):
+        if pid not in providers:
+            continue
+        name, secret, run = providers[pid]
+        key = _get_secret(secret)
+        if not key:
+            errors.append(f"{name}: {secret} not set")
+            continue
+        until = _provider_cooldown.get(pid, 0)
+        if time.time() < until:
+            reasons.append(f"{name} limit reached")
+            errors.append(f"{name}: quota limit reached, skipped until "
+                          f"{datetime.fromtimestamp(until).strftime('%H:%M')}")
+            continue
+        try:
+            text = run(key)
+            note = f"{reasons[0]}, so {name} was used instead." if reasons else None
+            return text, None, name, note
+        except Exception as e:
+            if _is_quota_error(e):
+                _provider_cooldown[pid] = time.time() + _COOLDOWN_SECONDS
+                reasons.append(f"{name} limit reached")
+                errors.append(f"{name} limit reached: {type(e).__name__}: {str(e)[:200]}")
+            else:
+                reasons.append(f"{name} unavailable")
+                errors.append(f"{name} failed: {type(e).__name__}: {str(e)[:300]}")
+    return None, " | ".join(errors) or "No AI provider configured", None, None
 
 
 # --------------------------------------------------------------------------- #
@@ -509,6 +663,9 @@ def evaluate_stock(ticker, config_in=None):
     if d["currency"] and d["fin_currency"] and d["currency"] != d["fin_currency"]:
         warnings.append(f"Price currency ({d['currency']}) differs from financial statement currency "
                         f"({d['fin_currency']}), which is common for ADRs. Per-share values are unreliable.")
+    if d.get("shares_source") not in (None, "market cap / price"):
+        warnings.append(f"Share count taken from {d['shares_source']} because Yahoo returned no market cap. "
+                        "Per-share values may be slightly off for dual-class companies.")
     if d.get("share_mismatch"):
         warnings.append("Yahoo's share count differs from market cap / price by more than 5% (often dual-class "
                         "shares). Using market cap / price.")
@@ -549,8 +706,9 @@ def evaluate_stock(ticker, config_in=None):
                f"probability value > price {np.mean(paths > price):.0%}; cost of equity {ke:.1%}; "
                f"base growth {base_growth:.1%}; FCF margin {fcf_margin:.1%}"
                + ("; FCF is after stock-based compensation" if sbc_adjusted else ""))
-    genai_text, genai_error = fetch_genai_stock_analysis(
-       ticker, d["name"], context, cfg["gemini_model"], market)
+    genai_text, genai_error, genai_provider, genai_note = fetch_genai_stock_analysis(
+        ticker, d["name"], context, cfg["gemini_model"], market,
+        openai_model=cfg["openai_model"], order=cfg["ai_provider_order"])
 
     output = {
         # keys the original front end reads
@@ -586,6 +744,8 @@ def evaluate_stock(ticker, config_in=None):
         "fraction_nonpositive": frac_nonpos,
         "warnings": warnings,
         "genai_error": genai_error,
+        "genai_provider": genai_provider,
+        "genai_note": genai_note,
     }
     return output, "Success", plot_path
 
