@@ -6,3 +6,4 @@ pandas
 scipy
 matplotlib
 google-genai
+openai
