@@ -117,8 +117,8 @@ def render_results(result, status, plot_path):
         with st.container(border=True):
             # Escape "$" so Streamlit doesn't treat text between dollar signs as LaTeX
             st.markdown(result["genai_analysis"].replace("$", "\\$"))
-    elif result.get("genai_error"):
-        st.info(f"Strategic analysis unavailable. {result['genai_error']}")
+    #elif result.get("genai_error"):
+     #   st.info(f"Strategic analysis unavailable. {result['genai_error']}")
 
 
 # Title
